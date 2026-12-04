@@ -38,7 +38,10 @@ MAX_PICKS = 10
 
 # Tuned on the kit's 12 practice snapshots (13/13 pass at the 0.4 bar).
 SPIKE_K = 3.0          # a recent day > SPIKE_K * median counts as a spike
-GROWTH_CAP = 0.35      # clamp on the measured daily log-growth rate
+GROWTH_CAP = 0.20      # clamp on the measured daily log-growth rate:
+                       # the median-half slope is already noise-damped,
+                       # and growth above ~20%/day is mostly tiny-base
+                       # noise that does not sustain for 30 days
 GROWTH_FLOOR = -0.10   # clamp on the downside
 GROWTH_DECAY = 0.7     # growth is assumed to fade to 70% when projecting
 FAV_WEIGHT = 0.5       # retention prior: favorites share
@@ -51,7 +54,9 @@ CUT_QUIET = 0.3
 CUT_NORMAL = 0.0
 CUT_VIRAL = -0.4
 LIMIT_QUIET = 4
-LIMIT_NORMAL = 8
+LIMIT_NORMAL = 6       # normal weeks have 4-8 breakouts; the 7th/8th
+                       # picks score barely above the cut and are usually
+                       # wrong, costing denominator as well as rank
 
 
 def _median(values):
@@ -108,11 +113,23 @@ def _classify_week(features):
     return "quiet"
 
 
+CLIFF_K = 3.0        # last-2-days mean above this multiple of the
+                     # previous-3-days mean counts as a spike episode:
+                     # in the 12 practice snapshots no breakout at all
+                     # has a ratio >= 3, while 55 non-breakouts do
+
+
 def _clean_spikes(daily, spike_k):
     """Replace one-day spikes in the nonzero series by the series median.
 
-    Only when a value above spike_k * median shows up in the last three
-    nonzero days; otherwise the series is returned unchanged.
+    Two shapes, both seen in the practice snapshots:
+      * a cliff episode: the last two days jump far above the three days
+        before them (a flat game with a sudden 10x jump that then fades).
+        No breakout in the practice set has such a jump, so the last two
+        days are replaced by the pre-jump median.
+      * a single huge day that also towers over its own neighbours. A
+        sustained climb has its last days all high, so those days must
+        not be cleaned away (they are growth, not a spike).
     """
     nz = [x for x in daily if x > 0]
     if len(nz) < 4:
@@ -120,9 +137,30 @@ def _clean_spikes(daily, spike_k):
     med = _median(nz)
     if med < 20:
         return nz
+    if len(nz) >= 5:
+        prev3 = statistics.mean(nz[-5:-2])
+        if prev3 >= 20:
+            last2 = statistics.mean(nz[-2:])
+            if last2 > CLIFF_K * prev3:
+                base = _median(nz[:-2])
+                return nz[:-2] + [base, base]
     if not any(x > spike_k * med for x in nz[-3:]):
         return nz
-    return [med if x > spike_k * med else x for x in nz]
+
+    def is_spike(i):
+        x = nz[i]
+        if x <= spike_k * med:
+            return False
+        neighbours = []
+        if i > 0:
+            neighbours.append(nz[i - 1])
+        if i < len(nz) - 1:
+            neighbours.append(nz[i + 1])
+        if not neighbours:
+            return False
+        return x > 2.0 * max(neighbours)
+
+    return [med if is_spike(i) else x for i, x in enumerate(nz)]
 
 
 def _retention_prior(game):
@@ -159,9 +197,14 @@ def _game_score(game):
         return -99.0
     level = statistics.mean(nz[-3:])
     if len(nz) >= 6:
-        before = statistics.mean(nz[-6:-3])
-        after = statistics.mean(nz[-3:])
-        growth = math.log(after / before) / 3.0 if before > 0 and after > 0 else 0.0
+        # Steady trend from the whole series: median of the second half
+        # vs median of the first half. Medians (not means) so a single
+        # stray day cannot move the slope, and the full 14 days so a
+        # late 3-day burst does not masquerade as lasting growth.
+        half = len(nz) // 2
+        before = _median(nz[:half])
+        after = _median(nz[half:])
+        growth = math.log(after / before) / half if before > 0 and after > 0 else 0.0
     elif len(nz) >= 2:
         growth = math.log(nz[-1] / nz[0]) / max(1, len(nz) - 1) if nz[0] > 0 else 0.0
     else:
